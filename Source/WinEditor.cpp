@@ -1,0 +1,736 @@
+#include "WinEditor.h"
+#include "FormantStretchNative.h"
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <vector>
+
+namespace {
+constexpr int editorWidth = 680;
+constexpr int editorHeight = 424;
+
+// ---------------------------------------------------------------------------
+// Palette (FL-like: charcoal greys + orange accent). Tweak here to retune
+// the whole interface; nothing else in the file hard-codes colours.
+// ---------------------------------------------------------------------------
+namespace ui {
+const juce::Colour bg        {0xff2a2f33};
+const juce::Colour panel     {0xff343a3f};
+const juce::Colour panelEdge {0xff1d2124};
+const juce::Colour well      {0xff1a1e21};
+const juce::Colour control   {0xff454d53};
+const juce::Colour controlHi {0xff566066};
+const juce::Colour text      {0xffd8dde1};
+const juce::Colour dim       {0xff8c969d};
+const juce::Colour accent    {0xffff9a2e};
+const juce::Colour playing   {0xff5fd068};
+const juce::Colour zone      {0xff4fc3f7};
+
+juce::Font font(float height, bool bold = false) {
+    return juce::Font(juce::FontOptions(height, bold ? juce::Font::bold : juce::Font::plain));
+}
+}
+
+juce::String fileName(const std::wstring& path) {
+    return path.empty() ? juce::String() : juce::String(path.c_str());
+}
+
+void setLabel(juce::Label& label, const juce::String& value) {
+    label.setText(value, juce::dontSendNotification);
+    label.setColour(juce::Label::textColourId, ui::text);
+}
+
+// ---------------------------------------------------------------------------
+// FL-style look and feel: flat dark controls, orange value arcs, no chrome.
+// ---------------------------------------------------------------------------
+class FlLook final : public juce::LookAndFeel_V4 {
+public:
+    FlLook() {
+        setColour(juce::ResizableWindow::backgroundColourId, ui::bg);
+        setColour(juce::Label::textColourId, ui::text);
+
+        setColour(juce::TextButton::buttonColourId, ui::control);
+        setColour(juce::TextButton::textColourOffId, ui::text);
+        setColour(juce::TextButton::textColourOnId, ui::text);
+
+        setColour(juce::ComboBox::backgroundColourId, ui::control);
+        setColour(juce::ComboBox::textColourId, ui::text);
+        setColour(juce::ComboBox::outlineColourId, ui::panelEdge);
+        setColour(juce::ComboBox::arrowColourId, ui::accent);
+
+        setColour(juce::PopupMenu::backgroundColourId, ui::panel);
+        setColour(juce::PopupMenu::textColourId, ui::text);
+        setColour(juce::PopupMenu::highlightedBackgroundColourId, ui::accent);
+        setColour(juce::PopupMenu::highlightedTextColourId, ui::well);
+
+        setColour(juce::Slider::thumbColourId, ui::text);
+        setColour(juce::Slider::trackColourId, ui::accent);
+        setColour(juce::Slider::rotarySliderFillColourId, ui::accent);
+        setColour(juce::Slider::textBoxTextColourId, ui::text);
+        setColour(juce::Slider::textBoxBackgroundColourId, ui::well);
+        setColour(juce::Slider::textBoxOutlineColourId, ui::panelEdge);
+        setColour(juce::Slider::textBoxHighlightColourId, ui::accent.withAlpha(0.4f));
+
+        setColour(juce::TextEditor::backgroundColourId, ui::well);
+        setColour(juce::TextEditor::textColourId, ui::text);
+        setColour(juce::TextEditor::highlightColourId, ui::accent.withAlpha(0.4f));
+        setColour(juce::TextEditor::outlineColourId, ui::panelEdge);
+        setColour(juce::TextEditor::focusedOutlineColourId, ui::accent);
+        setColour(juce::CaretComponent::caretColourId, ui::accent);
+    }
+
+    juce::Font getTextButtonFont(juce::TextButton&, int) override { return ui::font(12.5f); }
+    juce::Font getComboBoxFont(juce::ComboBox&) override { return ui::font(12.5f); }
+    juce::Font getPopupMenuFont() override { return ui::font(12.5f); }
+
+    juce::Label* createSliderTextBox(juce::Slider& slider) override {
+        auto* label = LookAndFeel_V4::createSliderTextBox(slider);
+        label->setFont(ui::font(12.f));
+        label->setJustificationType(juce::Justification::centred);
+        return label;
+    }
+
+    void drawButtonBackground(juce::Graphics& g, juce::Button& button, const juce::Colour&,
+                              bool highlighted, bool down) override {
+        const auto r = button.getLocalBounds().toFloat().reduced(0.5f);
+        const auto base = down ? ui::accent.darker(0.15f)
+                               : (highlighted ? ui::controlHi : ui::control);
+        g.setGradientFill(juce::ColourGradient(base.brighter(0.08f), 0.f, r.getY(),
+                                               base.darker(0.12f), 0.f, r.getBottom(), false));
+        g.fillRoundedRectangle(r, 3.f);
+        g.setColour(ui::panelEdge);
+        g.drawRoundedRectangle(r, 3.f, 1.f);
+    }
+
+    void drawComboBox(juce::Graphics& g, int width, int height, bool, int, int, int, int,
+                      juce::ComboBox& box) override {
+        const auto r = juce::Rectangle<float>(0.f, 0.f, float(width), float(height)).reduced(0.5f);
+        g.setColour(box.isMouseOver() ? ui::controlHi : ui::control);
+        g.fillRoundedRectangle(r, 3.f);
+        g.setColour(ui::panelEdge);
+        g.drawRoundedRectangle(r, 3.f, 1.f);
+        const float cx = float(width) - 14.f, cy = float(height) * 0.5f;
+        juce::Path arrow;
+        arrow.addTriangle(cx - 4.f, cy - 2.f, cx + 4.f, cy - 2.f, cx, cy + 3.f);
+        g.setColour(ui::accent);
+        g.fillPath(arrow);
+    }
+
+    void drawLinearSlider(juce::Graphics& g, int x, int y, int width, int height, float sliderPos,
+                          float minSliderPos, float maxSliderPos, juce::Slider::SliderStyle style,
+                          juce::Slider& slider) override {
+        if (style != juce::Slider::LinearHorizontal) {
+            LookAndFeel_V4::drawLinearSlider(g, x, y, width, height, sliderPos,
+                                             minSliderPos, maxSliderPos, style, slider);
+            return;
+        }
+        const float cy = float(y) + float(height) * 0.5f;
+        const juce::Rectangle<float> track(float(x), cy - 3.f, float(width), 6.f);
+        g.setColour(ui::well);
+        g.fillRoundedRectangle(track, 3.f);
+        g.setColour(ui::panelEdge);
+        g.drawRoundedRectangle(track, 3.f, 1.f);
+        g.setColour(ui::accent);
+        g.fillRoundedRectangle(track.withRight(std::max(track.getX() + 3.f, sliderPos)).reduced(1.f, 1.f), 2.f);
+        const bool hot = slider.isMouseOverOrDragging();
+        g.setColour(hot ? juce::Colours::white : ui::text);
+        g.fillRoundedRectangle(juce::Rectangle<float>(8.f, 16.f).withCentre({sliderPos, cy}), 2.5f);
+        g.setColour(ui::panelEdge);
+        g.drawRoundedRectangle(juce::Rectangle<float>(8.f, 16.f).withCentre({sliderPos, cy}), 2.5f, 1.f);
+    }
+
+    void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height, float pos,
+                          float startAngle, float endAngle, juce::Slider& slider) override {
+        const auto area = juce::Rectangle<float>(float(x), float(y), float(width), float(height)).reduced(4.f);
+        const float d = std::min(area.getWidth(), area.getHeight());
+        const auto c = area.getCentre();
+        const float angle = startAngle + pos * (endAngle - startAngle);
+        const float mid = slider.getMinimum() < 0.0 ? 0.5f * (startAngle + endAngle) : startAngle; // bipolar: top = zero
+        const float arcR = d * 0.5f - 2.f;
+        const bool hot = slider.isMouseOverOrDragging();
+
+        juce::Path track, value;
+        track.addCentredArc(c.x, c.y, arcR, arcR, 0.f, startAngle, endAngle, true);
+        value.addCentredArc(c.x, c.y, arcR, arcR, 0.f, mid, angle, true);
+        const juce::PathStrokeType stroke(3.f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+        g.setColour(ui::well);
+        g.strokePath(track, stroke);
+        g.setColour(hot ? ui::accent.brighter(0.2f) : ui::accent);
+        g.strokePath(value, stroke);
+
+        const auto body = juce::Rectangle<float>(d, d).withCentre(c).reduced(d * 0.17f);
+        g.setGradientFill(juce::ColourGradient(juce::Colour(0xff555e64), body.getX(), body.getY(),
+                                               juce::Colour(0xff2b3135), body.getX(), body.getBottom(), false));
+        g.fillEllipse(body);
+        g.setColour(ui::panelEdge);
+        g.drawEllipse(body, 1.2f);
+
+        juce::Path tick;
+        tick.addRoundedRectangle(-1.3f, -body.getHeight() * 0.5f + 2.5f, 2.6f, body.getHeight() * 0.32f, 1.f);
+        g.setColour(juce::Colours::white);
+        g.fillPath(tick, juce::AffineTransform::rotation(angle).translated(c.x, c.y));
+    }
+};
+}
+
+// Matches the graphical editor of the v0.2 VST3, without requiring a VST wrapper.
+class FormantStretchView final : public juce::Component,
+                             public juce::FileDragAndDropTarget,
+                             private juce::ChangeListener,
+                             private juce::Timer {
+public:
+    explicit FormantStretchView(FormantStretchNative& native)
+        : plugin_(native), thumbnail_(16, thumbnailFormats_, cache_) {
+        setOpaque(true);
+        setSize(editorWidth, editorHeight);
+        thumbnailFormats_.registerBasicFormats();
+        thumbnail_.addChangeListener(this);
+
+        setLookAndFeel(&theme_);
+
+        addAndMakeVisible(loadButton_);
+        addAndMakeVisible(wavLabel_);
+        addAndMakeVisible(sliceModeLabel_);
+        addAndMakeVisible(countLabel_);
+        addAndMakeVisible(rootLabel_);
+        addAndMakeVisible(statusLabel_);
+        addAndMakeVisible(warningLabel_);
+        addAndMakeVisible(sliceMode_);
+        addAndMakeVisible(count_);
+        addAndMakeVisible(root_);
+        addAndMakeVisible(pitchLabel_);
+        addAndMakeVisible(pitch_);
+        addAndMakeVisible(stretchLabel_);
+        addAndMakeVisible(stretch_);
+        addAndMakeVisible(tail_);
+        addAndMakeVisible(copyZone_);
+
+        for (auto* label : { &wavLabel_, &sliceModeLabel_, &countLabel_, &rootLabel_,
+                             &statusLabel_, &warningLabel_ })
+            label->setFont(ui::font(12.f));
+        wavLabel_.setFont(ui::font(13.5f, true));
+
+        setLabel(pitchLabel_, "PITCH");
+        pitchLabel_.setFont(ui::font(10.5f, true));
+        pitchLabel_.setColour(juce::Label::textColourId, ui::dim);
+        pitch_.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        pitch_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 78, 18);
+        pitch_.setRange(-24.0, 24.0, 0.01);
+        pitch_.setTextValueSuffix(" st");
+        pitch_.setDoubleClickReturnValue(true, 0.0);
+        pitch_.onValueChange = [this] { pushSettings(); };
+
+        setLabel(stretchLabel_, "STRETCH");
+        stretchLabel_.setFont(ui::font(10.5f, true));
+        stretchLabel_.setColour(juce::Label::textColourId, ui::dim);
+        stretch_.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        stretch_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 78, 18);
+        stretch_.setRange(1.0, 64.0, 0.1);
+        stretch_.setSkewFactorFromMidPoint(8.0);
+        stretch_.setTextValueSuffix(" x");
+        stretch_.setDoubleClickReturnValue(true, 4.0);
+        stretch_.onValueChange = [this] { pushSettings(); };
+        tail_.setColour(juce::ToggleButton::textColourId, ui::text);
+        tail_.setColour(juce::ToggleButton::tickColourId, ui::accent);
+        tail_.onClick = [this] { pushSettings(); };
+        copyZone_.onClick = [this] { plugin_.copyZoneToAll(selectedSlice_); repaint(); };
+
+        setLabel(sliceModeLabel_, "Slicer");
+        setLabel(countLabel_, "Equal divisions");
+        setLabel(rootLabel_, "First slice MIDI note");
+        for (auto* label : { &sliceModeLabel_, &countLabel_, &rootLabel_ })
+            label->setColour(juce::Label::textColourId, ui::dim);
+        setLabel(warningLabel_, "Blue handles: stretch zone   |   Orange: slice marker   |   Ctrl + wheel: zoom   |   Double-click: fit");
+        warningLabel_.setJustificationType(juce::Justification::centred);
+        warningLabel_.setColour(juce::Label::textColourId, ui::dim);
+        wavLabel_.setJustificationType(juce::Justification::centredLeft);
+        statusLabel_.setJustificationType(juce::Justification::centredLeft);
+
+        sliceMode_.addItem("WAV markers / detect silence", 1);
+        sliceMode_.addItem("Equal divisions", 2);
+
+        for (auto* slider : { &count_, &root_ }) {
+            slider->setSliderStyle(juce::Slider::LinearHorizontal);
+            slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 22);
+        }
+        count_.setRange(1.0, 64.0, 1.0);
+        root_.setRange(0.0, 127.0, 1.0);
+
+        loadButton_.onClick = [this] { chooseWav(); };
+        sliceMode_.onChange = [this] { pushSettings(); };
+        count_.onValueChange = [this] { pushSettings(); };
+        root_.onValueChange = [this] { pushSettings(); };
+
+        pullSettings();
+        refreshFilePreview();
+        const auto saved = plugin_.display();
+        if (!saved.wavFullPath.empty()) {
+            juce::File existing(juce::String(saved.wavFullPath.c_str()));
+            if (existing.existsAsFile()) thumbnail_.setSource(new juce::FileInputSource(existing));
+        }
+        refreshStatus();
+        startTimerHz(40); // refresh host pitch/slice diagnostics when FL plays notes
+    }
+
+    ~FormantStretchView() override {
+        stopTimer();
+        thumbnail_.removeChangeListener(this);
+        setLookAndFeel(nullptr);
+    }
+
+    void paint(juce::Graphics& g) override {
+        g.fillAll(ui::bg);
+
+        drawPanel(g, panelSlicer_, "SLICER");
+        drawPanel(g, panelPitch_, nullptr); // its header is pitchLabel_
+        drawPanel(g, panelStretch_, nullptr);
+
+        // Waveform well / drop zone.
+        const auto waveF = waveBounds_.toFloat();
+        g.setColour(ui::well);
+        g.fillRoundedRectangle(waveF, 4.f);
+        g.setColour(ui::panelEdge);
+        g.drawRoundedRectangle(waveF.reduced(0.5f), 4.f, 1.f);
+        if (dragOver_) {
+            g.setColour(ui::accent);
+            g.drawRoundedRectangle(waveF.reduced(1.f), 4.f, 2.f);
+        }
+        g.setColour(ui::panelEdge.brighter(0.2f));
+        g.drawHorizontalLine(waveBounds_.getCentreY(), float(waveBounds_.getX()), float(waveBounds_.getRight()));
+
+        if (thumbnail_.getTotalLength() > 0) {
+            g.setColour(ui::accent.withAlpha(0.92f));
+            thumbnail_.drawChannels(g, waveBounds_, viewStart_ * thumbnail_.getTotalLength(),
+                                    (viewStart_ + viewSpan_) * thumbnail_.getTotalLength(), 0.85f);
+        } else {
+            g.setColour(ui::dim);
+            g.setFont(ui::font(13.f));
+            g.drawFittedText("Drop a chromatic WAV here, or press Load WAV", waveBounds_,
+                             juce::Justification::centred, 1);
+        }
+
+        const auto slices = plugin_.sliceSnapshot();
+        const int total = plugin_.wavFrameCount();
+        const auto zones = plugin_.zoneSnapshot();
+        g.reduceClipRegion(waveBounds_);
+        if (total > 0) {
+            for (size_t i = 0; i < slices.size(); ++i) {
+                const float left = screenX(double(slices[i].begin) / total);
+                const float right = screenX(double(slices[i].end) / total);
+                if (right < waveBounds_.getX() || left > waveBounds_.getRight()) continue;
+                const bool playing = std::find(active_.begin(), active_.end(), int(i)) != active_.end();
+                if (playing || int(i) == selectedSlice_) {
+                    g.setColour(playing ? ui::playing.withAlpha(0.30f) : ui::accent.withAlpha(0.16f));
+                    g.fillRect(juce::Rectangle<float>(left, float(waveBounds_.getY()),
+                                                     right - left, float(waveBounds_.getHeight())));
+                }
+                g.setColour(ui::accent.withAlpha(0.55f));
+                g.drawVerticalLine(juce::roundToInt(left), float(waveBounds_.getY()),
+                                   float(waveBounds_.getBottom()));
+                if (i > 0) {
+                    g.setColour(ui::accent);
+                    g.fillRoundedRectangle(left - 4.f, float(waveBounds_.getY()) + 3.f,
+                                           8.f, 19.f, 3.f);
+                }
+                if (i < zones.size()) {
+                    const float za = left + (right - left) * zones[i].from;
+                    const float zb = left + (right - left) * zones[i].to;
+                    const float top = float(waveBounds_.getY()), h = float(waveBounds_.getHeight());
+                    g.setColour(ui::zone.withAlpha(int(i) == selectedSlice_ ? 0.30f : 0.14f));
+                    g.fillRect(juce::Rectangle<float>(za, top, zb - za, h));
+                    g.setColour(ui::zone);
+                    for (float x : {za, zb}) {
+                        g.drawVerticalLine(juce::roundToInt(x), top, top + h);
+                        g.fillRoundedRectangle(x - 3.f, top + h - 38.f, 6.f, 19.f, 2.f);
+                    }
+                }
+                // Note name of the key that plays this slice (FL convention: C5 = MIDI 60).
+                const float visibleLeft = std::max(left, float(waveBounds_.getX()));
+                const float visibleRight = std::min(right, float(waveBounds_.getRight()));
+                if (visibleRight - visibleLeft >= 24.f) {
+                    g.setColour(playing ? ui::playing : ui::dim);
+                    g.setFont(ui::font(10.5f));
+                    const auto name = juce::MidiMessage::getMidiNoteName(
+                        juce::jlimit(0, 127, rootNote_ + int(i)), true, true, 5);
+                    g.drawText(name, juce::Rectangle<float>(visibleLeft, float(waveBounds_.getBottom()) - 17.f,
+                                                            visibleRight - visibleLeft, 14.f),
+                               juce::Justification::centred, false);
+                }
+            }
+        }
+    }
+
+    void resized() override {
+        const int m = 12;
+        const int w = getWidth();
+
+        // Top strip: file name + Load WAV.
+        wavLabel_.setBounds(m, 10, w - 2 * m - 130, 26);
+        loadButton_.setBounds(w - m - 110, 9, 110, 28);
+
+        // Waveform / drop zone.
+        waveBounds_ = {m, 46, w - 2 * m, 150};
+
+        // Status line.
+        statusLabel_.setBounds(m, 202, w - 2 * m, 24);
+
+        // Panels.
+        const int py = 236, ph = 120;
+        panelSlicer_ = {m, py, 406, ph};
+        panelStretch_ = {panelSlicer_.getRight() + 10, py, 115, ph};
+        const int pitchX = panelStretch_.getRight() + 10;
+        panelPitch_ = {pitchX, py, w - m - pitchX, ph};
+
+        // SLICER: label on the left, control on the right.
+        {
+            const int lx = panelSlicer_.getX() + 12, cx = panelSlicer_.getX() + 136;
+            const int cw = panelSlicer_.getRight() - 12 - cx;
+            sliceModeLabel_.setBounds(lx, py + 28, 120, 26);
+            sliceMode_.setBounds(cx, py + 28, cw, 26);
+            countLabel_.setBounds(lx, py + 58, 120, 26);
+            count_.setBounds(cx, py + 58, cw, 26);
+            rootLabel_.setBounds(lx, py + 88, 124, 26);
+            root_.setBounds(cx, py + 88, cw, 26);
+        }
+
+        // PITCH: header + big knob with its value underneath.
+        pitchLabel_.setBounds(panelPitch_.getX() + 12, py + 5, panelPitch_.getWidth() - 24, 16);
+        pitch_.setBounds(panelPitch_.getX() + (panelPitch_.getWidth() - 80) / 2, py + 22, 80, 94);
+
+        stretchLabel_.setBounds(panelStretch_.getX() + 12, py + 5, panelStretch_.getWidth() - 24, 16);
+        stretch_.setBounds(panelStretch_.getX() + (panelStretch_.getWidth() - 80) / 2, py + 22, 80, 94);
+
+        tail_.setBounds(m, panelPitch_.getBottom() + 8, 220, 24);
+        copyZone_.setBounds(w - m - 180, panelPitch_.getBottom() + 8, 180, 24);
+        warningLabel_.setBounds(m, panelPitch_.getBottom() + 40, w - 2 * m, 20);
+    }
+
+    void mouseDown(const juce::MouseEvent& event) override {
+        if (!waveBounds_.contains(event.getPosition())) return;
+        const auto slices = plugin_.sliceSnapshot();
+        const int total = plugin_.wavFrameCount();
+        if (total <= 0) return;
+        draggedBoundary_ = -1;
+        draggedZone_ = -1;
+        // Zone handles live in the lower part of the waveform.
+        if (event.y >= waveBounds_.getBottom() - 42) {
+            const auto zones = plugin_.zoneSnapshot();
+            float best = 9.0f;
+            for (size_t i = 0; i < slices.size() && i < zones.size(); ++i) {
+                const float a = screenX(double(slices[i].begin) / total);
+                const float b = screenX(double(slices[i].end) / total);
+                for (int side = 0; side < 2; ++side) {
+                    const float x = a + (b - a) * (side ? zones[i].to : zones[i].from);
+                    const float d = std::abs(float(event.x) - x);
+                    if (d < best) { best = d; draggedZone_ = int(i); draggedSide_ = side; }
+                }
+            }
+            if (draggedZone_ >= 0) {
+                selectedSlice_ = draggedZone_;
+                setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+                refreshStatus();
+                repaint();
+                return;
+            }
+        }
+        float bestDistance = 9.0f;
+        for (size_t i = 1; i < slices.size(); ++i) {
+            const float x = screenX(double(slices[i].begin) / total);
+            const float distance = std::abs(float(event.x) - x);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                draggedBoundary_ = int(i);
+            }
+        }
+        if (draggedBoundary_ > 0) {
+            selectedSlice_ = draggedBoundary_;
+            setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+            updateDraggedBoundary(event.x);
+        } else {
+            const double position = viewStart_ + viewSpan_ * fraction(event.x);
+            selectedSlice_ = -1;
+            for (size_t i = 0; i < slices.size(); ++i) {
+                if (position >= float(slices[i].begin) / float(total) &&
+                    position < float(slices[i].end) / float(total)) {
+                    selectedSlice_ = int(i);
+                    break;
+                }
+            }
+        }
+        refreshStatus();
+        repaint();
+    }
+
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override {
+        if (!waveBounds_.contains(e.getPosition())) return;
+        const int frames = plugin_.wavFrameCount();
+        if (frames < 2) return;
+        if (e.mods.isCtrlDown()) {
+            const double anchor = fraction(e.x);
+            const double next = std::clamp(viewSpan_ * std::exp(-2.0 * wheel.deltaY),
+                                           std::min(1.0, 32.0 / frames), 1.0);
+            viewStart_ += anchor * (viewSpan_ - next);
+            viewSpan_ = next;
+        } else {
+            viewStart_ -= viewSpan_ * (wheel.deltaX + wheel.deltaY) * 0.4;
+        }
+        viewStart_ = std::clamp(viewStart_, 0.0, 1.0 - viewSpan_);
+        repaint(waveBounds_);
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent& e) override {
+        if (waveBounds_.contains(e.getPosition())) { viewStart_ = 0; viewSpan_ = 1; repaint(waveBounds_); }
+    }
+
+    void mouseDrag(const juce::MouseEvent& event) override {
+        if (draggedBoundary_ > 0) updateDraggedBoundary(event.x);
+        if (draggedZone_ >= 0) updateDraggedZone(event.x);
+    }
+
+    void mouseUp(const juce::MouseEvent&) override {
+        draggedBoundary_ = -1;
+        draggedZone_ = -1;
+        setMouseCursor(juce::MouseCursor::NormalCursor);
+    }
+
+    bool isInterestedInFileDrag(const juce::StringArray& files) override {
+        for (const auto& path : files)
+            if (juce::File(path).hasFileExtension("wav")) return true;
+        return false;
+    }
+
+    void fileDragEnter(const juce::StringArray&, int, int) override {
+        dragOver_ = true;
+        repaint(waveBounds_);
+    }
+
+    void fileDragExit(const juce::StringArray&) override {
+        dragOver_ = false;
+        repaint(waveBounds_);
+    }
+
+    void filesDropped(const juce::StringArray& files, int, int) override {
+        dragOver_ = false;
+        repaint(waveBounds_);
+        for (const auto& path : files) {
+            const juce::File file(path);
+            if (file.hasFileExtension("wav")) { loadFile(file); break; }
+        }
+    }
+
+private:
+    FormantStretchNative& plugin_;
+    FlLook theme_;
+    juce::TextButton loadButton_{"Load WAV"};
+    juce::Label wavLabel_, sliceModeLabel_, countLabel_, rootLabel_, statusLabel_, warningLabel_;
+    juce::ComboBox sliceMode_;
+    juce::Label pitchLabel_;
+    juce::Slider pitch_;
+    juce::Label stretchLabel_;
+    juce::Slider stretch_;
+    juce::ToggleButton tail_{"Play ending on release"};
+    juce::TextButton copyZone_{"Copy zone to all slices"};
+    juce::Rectangle<int> panelStretch_;
+    int draggedZone_ = -1, draggedSide_ = 0;
+    juce::Slider count_, root_;
+    juce::AudioFormatManager thumbnailFormats_;
+    juce::AudioThumbnailCache cache_{5};
+    juce::AudioThumbnail thumbnail_;
+    juce::Rectangle<int> waveBounds_;
+    juce::Rectangle<int> panelSlicer_, panelPitch_;
+    double viewStart_ = 0, viewSpan_ = 1;
+    std::vector<int> active_;
+    int rootNote_ = 60;        // cached copy of the first-slice note, so paint() never takes the plugin lock
+    bool dragOver_ = false;
+    double fraction(int x) const { return double(x - waveBounds_.getX()) / waveBounds_.getWidth(); }
+    float screenX(double position) const {
+        return float(waveBounds_.getX() + waveBounds_.getWidth() * (position - viewStart_) / viewSpan_);
+    }
+    int selectedSlice_ = -1;
+    int draggedBoundary_ = -1;
+    bool updatingControls_ = false;
+
+    static void drawPanel(juce::Graphics& g, juce::Rectangle<int> r, const char* title) {
+        g.setColour(ui::panel);
+        g.fillRoundedRectangle(r.toFloat(), 4.f);
+        g.setColour(ui::panelEdge);
+        g.drawRoundedRectangle(r.toFloat().reduced(0.5f), 4.f, 1.f);
+        if (title) {
+            g.setColour(ui::dim);
+            g.setFont(ui::font(10.5f, true));
+            g.drawText(title, r.getX() + 12, r.getY() + 5, r.getWidth() - 24, 16,
+                       juce::Justification::centredLeft);
+        }
+    }
+
+    void updateDraggedBoundary(int x) {
+        const int total = plugin_.wavFrameCount();
+        if (draggedBoundary_ < 1 || total < 2) return;
+        const double proportion = juce::jlimit(0.0, 1.0,
+            double(x - waveBounds_.getX()) / double(waveBounds_.getWidth()));
+        const int frame = juce::roundToInt((viewStart_ + proportion * viewSpan_) * total);
+        if (plugin_.moveSliceBoundary(draggedBoundary_, frame)) {
+            refreshStatus();
+            repaint(waveBounds_);
+        }
+    }
+
+    void updateDraggedZone(int x) {
+        const auto slices = plugin_.sliceSnapshot();
+        const auto zones = plugin_.zoneSnapshot();
+        const int total = plugin_.wavFrameCount();
+        const auto i = size_t(draggedZone_);
+        if (i >= slices.size() || i >= zones.size() || total < 2) return;
+        const double frame = (viewStart_ + viewSpan_ * fraction(x)) * total;
+        const float value = float(juce::jlimit(0.0, 1.0,
+            (frame - slices[i].begin) / double(slices[i].end - slices[i].begin)));
+        auto zone = zones[i];
+        if (draggedSide_) zone.to = std::max(value, zone.from + .02f);
+        else zone.from = std::min(value, zone.to - .02f);
+        plugin_.setZone(draggedZone_, zone);
+        repaint(waveBounds_);
+    }
+
+    void pullSettings() {
+        updatingControls_ = true;
+        const auto s = plugin_.display().settings;
+        sliceMode_.setSelectedId(s.equalSlices ? 2 : 1, juce::dontSendNotification);
+        count_.setValue(s.sliceCount, juce::dontSendNotification);
+        pitch_.setValue(s.pitchCents / 100.0, juce::dontSendNotification);
+        root_.setValue(s.firstNote, juce::dontSendNotification);
+        rootNote_ = s.firstNote;
+        stretch_.setValue(s.stretch, juce::dontSendNotification);
+        tail_.setToggleState(s.playTail, juce::dontSendNotification);
+        updatingControls_ = false;
+    }
+
+    // Only the controls that exist in the UI are written back; every other setting
+    // (fallback glide, legacy slide-colour flag, MIDI offset) keeps its stored value.
+    void pushSettings() {
+        if (updatingControls_) return;
+        auto settings = plugin_.display().settings;
+        settings.equalSlices = sliceMode_.getSelectedId() == 2;
+        settings.sliceCount = int(std::lround(count_.getValue()));
+        settings.pitchCents = int(std::lround(pitch_.getValue() * 100.0));
+        settings.firstNote = int(std::lround(root_.getValue()));
+        settings.stretch = float(stretch_.getValue());
+        settings.playTail = tail_.getToggleState();
+        const bool resliced = settings.equalSlices != plugin_.display().settings.equalSlices
+                           || settings.sliceCount != plugin_.display().settings.sliceCount;
+        plugin_.updateSettings(settings);
+        if (resliced) selectedSlice_ = -1;
+        refreshStatus();
+        repaint();
+    }
+
+    void refreshFilePreview() {
+        const auto data = plugin_.display();
+        wavLabel_.setText(data.wavName.empty() ? "No WAV loaded" : fileName(data.wavName),
+                          juce::dontSendNotification);
+        // A JUCE thumbnail reproduces the same waveform display as our VST3.
+        // We only know the basename in Display, so the full path is passed to this
+        // method by loadFile() after each import.
+    }
+
+    void refreshStatus() {
+        const auto data = plugin_.display();
+        if (rootNote_ != data.settings.firstNote) {
+            rootNote_ = data.settings.firstNote;
+            repaint(waveBounds_);
+        }
+        juce::String status = juce::String(data.slices) + " slices";
+        if (data.lastMidiNote >= 0)
+            status += " | MIDI " + juce::String(data.lastMidiNote) + " -> #" + juce::String(data.lastSlice + 1);
+        const auto zones = plugin_.zoneSnapshot();
+        if (selectedSlice_ >= 0 && selectedSlice_ < int(zones.size())) {
+            const auto z = zones[size_t(selectedSlice_)];
+            status = "Slice " + juce::String(selectedSlice_ + 1) + " | stretch zone " +
+                     juce::String(z.from * 100.f, 1) + "% - " + juce::String(z.to * 100.f, 1) + "%";
+        } else if (data.slices == 1 && !data.wavName.empty())
+            status += "  |  Only 1 slice: try Equal divisions";
+        copyZone_.setEnabled(selectedSlice_ >= 0);
+        statusLabel_.setText(status, juce::dontSendNotification);
+    }
+
+    void loadFile(const juce::File& file) {
+        if (!file.existsAsFile() || !file.hasFileExtension("wav")) return;
+        const std::wstring path(file.getFullPathName().toWideCharPointer());
+        std::string error;
+        if (!plugin_.loadWav(path, error)) {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                   "FormantStretch", juce::String::fromUTF8(error.c_str()));
+            return;
+        }
+        selectedSlice_ = -1;
+        viewStart_ = 0;
+        viewSpan_ = 1;
+        thumbnail_.setSource(new juce::FileInputSource(file));
+        refreshFilePreview();
+        refreshStatus();
+        repaint();
+    }
+
+    void chooseWav() {
+        auto chooser = std::make_shared<juce::FileChooser>("Choose a chromatic WAV", juce::File(), "*.wav");
+        juce::Component::SafePointer<FormantStretchView> safeThis(this);
+        chooser->launchAsync(juce::FileBrowserComponent::openMode |
+                             juce::FileBrowserComponent::canSelectFiles,
+                             [safeThis, chooser](const juce::FileChooser& fc) {
+                                 if (safeThis != nullptr && fc.getResult().existsAsFile())
+                                     safeThis->loadFile(fc.getResult());
+                             });
+    }
+
+    void changeListenerCallback(juce::ChangeBroadcaster*) override { repaint(); }
+    void timerCallback() override {
+        auto playing = plugin_.playingSlices();
+        if (playing != active_) { active_ = std::move(playing); repaint(waveBounds_); }
+        refreshStatus();
+    }
+};
+
+NativeEditor::NativeEditor(FormantStretchNative& plugin) : plugin_(plugin) {}
+NativeEditor::~NativeEditor() { close(); }
+
+HWND NativeEditor::show(HWND parent) {
+    if (!::IsWindow(parent)) return nullptr;
+    if (!juceLifetime_) juceLifetime_ = std::make_unique<juce::ScopedJuceInitialiser_GUI>();
+    if (!view_) view_ = std::make_unique<FormantStretchView>(plugin_);
+    if (view_->isOnDesktop()) {
+        const auto existing = static_cast<HWND>(view_->getPeer() ? view_->getPeer()->getNativeHandle() : nullptr);
+        if (!::IsWindow(existing) || ::GetParent(existing) != parent)
+            view_->removeFromDesktop();
+    }
+    if (!view_->isOnDesktop())
+        view_->addToDesktop(0, parent); // Host-owned parent HWND
+    const auto handle = static_cast<HWND>(view_->getPeer() ? view_->getPeer()->getNativeHandle() : nullptr);
+    if (!::IsWindow(handle)) return nullptr;
+    // Ensure the JUCE peer really is a child window before publishing it to FL.
+    ::SetWindowLongPtrW(handle, GWL_STYLE,
+        (::GetWindowLongPtrW(handle, GWL_STYLE) & ~WS_POPUP) | WS_CHILD | WS_CLIPCHILDREN);
+    if (::GetParent(handle) != parent) ::SetParent(handle, parent);
+    view_->setVisible(true);
+    ::SetWindowPos(handle, nullptr, 0, 0, editorWidth, editorHeight,
+                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+    return handle;
+}
+
+void NativeEditor::hide() {
+    if (!view_) return;
+    view_->setVisible(false);
+    if (const auto hwnd = handle()) ::ShowWindow(hwnd, SW_HIDE);
+}
+
+void NativeEditor::close() {
+    // Destruction order is important: destroy all JUCE components before
+    // the JUCE message manager is shut down.
+    view_.reset();
+    juceLifetime_.reset();
+}
+
+HWND NativeEditor::handle() const {
+    if (!view_ || !view_->isOnDesktop()) return nullptr;
+    const auto hwnd = static_cast<HWND>(view_->getPeer() ? view_->getPeer()->getNativeHandle() : nullptr);
+    return ::IsWindow(hwnd) ? hwnd : nullptr;
+}
